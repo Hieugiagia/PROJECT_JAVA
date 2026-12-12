@@ -115,10 +115,15 @@ export default function DashboardPage() {
     2
   );
 
-  const currentCo2 = displayVal(
-    latestData?.co2 ?? (latestData as any)?.co2Level,
-    0
-  );
+  // Bo mach chi co cam bien MQ-135, do ADC tho chu KHONG do CO2 ppm.
+  // Firmware gui valid.co2=false nen backend luon tra co2=null; hien thi
+  // gasRaw that thay vi mot con so CO2 khong co can cu.
+  const gasRaw = latestData?.gasRaw ?? null;
+  const currentGas = displayVal(gasRaw, 0);
+  const gasNote =
+    gasRaw === null
+      ? "Chưa nhận dữ liệu cảm biến khí"
+      : "ADC thô từ MQ-135 (không phải ppm CO₂)";
 
   const currentLight = displayVal(latestData?.light, 0);
 
@@ -477,10 +482,10 @@ export default function DashboardPage() {
               />
 
               <StatCard
-                label="Air Quality (CO₂)"
-                value={currentCo2}
-                unit="ppm"
-                note="Khí gas / CO₂ ổn định"
+                label="Air Quality (ADC)"
+                value={currentGas}
+                unit="ADC"
+                note={gasNote}
                 icon="◉"
                 color="green"
               />
@@ -570,10 +575,10 @@ export default function DashboardPage() {
               />
 
               <StatCard
-                label="Air Quality (CO₂)"
-                value={currentCo2}
-                unit="ppm"
-                note="Khí CO₂ ổn định"
+                label="Air Quality (ADC)"
+                value={currentGas}
+                unit="ADC"
+                note={gasNote}
                 icon="◉"
                 color="green"
               />
