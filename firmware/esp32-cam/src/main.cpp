@@ -343,7 +343,7 @@ static void handleSerialCfgLine(const String& line) {
             copyTruncated(cfgWifiSsid, sizeof(cfgWifiSsid), s);
         }
     }
-    if (doc.containsKey("wifiPassword")) {
+    if (doc.containsKey("wifiPassword") && !doc["wifiPassword"].isNull()) {
         const char* p = doc["wifiPassword"] | "";
         if (strcmp(cfgWifiPassword, p) != 0) changed = true;
         copyTruncated(cfgWifiPassword, sizeof(cfgWifiPassword), p);
