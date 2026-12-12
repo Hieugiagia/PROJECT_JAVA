@@ -55,6 +55,10 @@ firmware/*/src/*.local.h
 .env.local
 FrontEnd/.env.local
 ai/.env
+# Keep the templates so a fresh clone knows every variable it can set.
+!BackEnd/.env.example
+!ai/.env.example
+!FrontEnd/.env.example
 ai/src/*.log
 
 # Local run logs from start_system.py / manual dev runs
