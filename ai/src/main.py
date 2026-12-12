@@ -577,19 +577,19 @@ def main():
                 cv2.imwrite(str(snap), frame)
                 event_id = str(uuid4())
                 print(f"[CANH BAO] Phat hien {real} ({al['confidence']:.0%}) -> {snap.name}")
+                # Gui anh cung luc voi canh bao: doi them mot vong upload S3 (~50ms)
+                # de snapshotKey co ngay trong tin dau tien. Truoc day key duoc bo
+                # sung bang mot tin alert-image rieng, va neu tin do roi thi canh
+                # bao khong bao gio co anh du anh da nam tren S3.
+                snapshot_key = None
+                if snapshot_storage:
+                    snapshot_key = snapshot_storage.upload(snap, args.camera_id, event_id)
+                    if snapshot_key is None:
+                        print(f"[S3] Giu anh local cho {event_id}: {snap.name}")
                 pub.publish("alert", {
                     "eventId": event_id, "type": "predator", "class": real,
-                    "confidence": round(al["confidence"], 3), "snapshotKey": None,
+                    "confidence": round(al["confidence"], 3), "snapshotKey": snapshot_key,
                     "ts": datetime.now(VIETNAM_TZ).isoformat()})
-                if snapshot_storage:
-                    def image_uploaded(key, eid=event_id):
-                        pub.publish("alert-image", {"eventId": eid, "snapshotKey": key,
-                                                    "ts": datetime.now(VIETNAM_TZ).isoformat()})
-
-                    def image_failed(exc, eid=event_id):
-                        print(f"[S3] Upload alert {eid} loi, giu anh local de retry: {exc}")
-
-                    snapshot_storage.submit(snap, args.camera_id, event_id, image_uploaded, image_failed)
 
             # ---- ve vach + HUD
             ip1 = (int(counter.p1[0]), int(counter.p1[1]))
