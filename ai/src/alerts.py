@@ -3,8 +3,10 @@
 Mot canh bao chi phat ra khi:
   1. do tin cay >= nguong cua LOAI do (nguong rieng tung loai, mac dinh dung chung),
   2. hop bao du lon (>= min_area_ratio dien tich khung) -> loai nhieu diem nho,
-  3. thay lien tiep >= streak_needed khung hinh -> loai phat hien nhay 1-2 khung,
-  4. cach canh bao truoc cua CUNG loai >= cooldown_s giay -> khong spam.
+  3. hop bao khong qua lon (<= max_area_ratio dien tich khung) -> loai "bao nham vat o sat
+     ong kinh" (ban tay dua sat camera bi model doan la ran, hop bao chiem ~90% khung),
+  4. thay lien tiep >= streak_needed khung hinh -> loai phat hien nhay 1-2 khung,
+  5. cach canh bao truoc cua CUNG loai >= cooldown_s giay -> khong spam.
 """
 from __future__ import annotations
 
@@ -33,10 +35,12 @@ def parse_conf_map(text: str) -> Dict[str, float]:
 
 class PredatorFilter:
     def __init__(self, conf_by_class: Dict[str, float] | None = None, default_conf: float = 0.5,
-                 min_area_ratio: float = 0.0003, streak_needed: int = 3, cooldown_s: float = 30.0):
+                 min_area_ratio: float = 0.0003, max_area_ratio: float = 0.6,
+                 streak_needed: int = 3, cooldown_s: float = 30.0):
         self.conf_by_class = {k.lower(): v for k, v in (conf_by_class or {}).items()}
         self.default_conf = default_conf
         self.min_area_ratio = min_area_ratio
+        self.max_area_ratio = max_area_ratio
         self.streak_needed = streak_needed
         self.cooldown_s = cooldown_s
         self.streak: Dict[str, int] = defaultdict(int)
@@ -50,7 +54,8 @@ class PredatorFilter:
         return min([self.default_conf, *self.conf_by_class.values()])
 
     def accepts(self, name: str, conf: float, area_ratio: float) -> bool:
-        return conf >= self.threshold(name) and area_ratio >= self.min_area_ratio
+        return (conf >= self.threshold(name)
+                and self.min_area_ratio <= area_ratio <= self.max_area_ratio)
 
     def reset_streaks(self) -> None:
         self.streak.clear()

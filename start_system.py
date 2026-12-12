@@ -92,6 +92,56 @@ def backend_is_ready() -> bool:
 FRONTEND_PORT = 3000
 
 
+def ask_for_discord_token(env_path: Path) -> None:
+    """Hoi token Discord khi BackEnd/.env chua co, de bot Discord hoat dong duoc.
+
+    Vi sao can: .env bi git-ignore nen thanh vien moi pull ve se co token trong.
+    Khong co token thi bot khong khoi dong, lenh /link khong ton tai, va viec lien
+    ket tai khoan khong bao gio thanh cong du da dang nhap dung.
+    """
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    except OSError:
+        return
+
+    def current() -> str:
+        for line in lines:
+            if line.strip().startswith("DISCORD_BOT_TOKEN="):
+                return line.split("=", 1)[1].strip()
+        return ""
+
+    if current():
+        return
+    if os.environ.get("SWIFTLET_SKIP_AUTO_CONFIG", "").lower() in ("1", "true", "yes"):
+        return
+    if not sys.stdin or not sys.stdin.isatty():
+        return
+
+    print("\n[Discord] Chua co DISCORD_BOT_TOKEN trong BackEnd/.env.")
+    print("  Tao bot tai https://discord.com/developers/applications -> Bot -> Reset Token")
+    token = input("  Dan token (Enter de bo qua, co the cau hinh sau trong web): ").strip()
+    if not token:
+        print("  [Discord] Bo qua; bot Discord se tat cho den khi co token.")
+        return
+
+    replacement = f"DISCORD_BOT_TOKEN={token}"
+    updated = []
+    replaced = False
+    for line in lines:
+        if line.strip().startswith("DISCORD_BOT_TOKEN="):
+            updated.append(replacement)
+            replaced = True
+        else:
+            updated.append(line)
+    if not replaced:
+        updated.append(replacement)
+    try:
+        env_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+        print("  [Discord] Da luu token vao BackEnd/.env")
+    except OSError as exc:
+        print(f"  [Discord] Khong ghi duoc BackEnd/.env ({exc})")
+
+
 def frontend_is_ready() -> bool:
     """True only when the default frontend port is serving THIS dashboard."""
     return frontend_ready_on(FRONTEND_PORT)
@@ -1133,6 +1183,7 @@ def main() -> int:
         if not be_env.exists() and be_env_example.exists():
             shutil.copyfile(be_env_example, be_env)
             print("[BE] Da tao BackEnd/.env tu .env.example")
+        ask_for_discord_token(be_env)
 
         if args.restart:
             kill_listeners_on_port(8080)
@@ -1259,7 +1310,13 @@ def main() -> int:
                     ai_env.setdefault("S3_BUCKET", "swiftlet-alerts")
                     if cam_ip:
                         ai_env["CAMERA_IP"] = cam_ip
-                    ai_cmd = [sys.executable, "main.py", "--headless", "--web-stream", "--source", ai_source]
+                    ai_cmd = [sys.executable, "main.py", "--headless", "--web-stream",
+              "--source", ai_source,
+              # Video da duoc tach khoi suy luan (video pump rieng) nen giu imgsz
+              # mac dinh 640 de nhan dien vat nho chinh xac hon.
+              "--predator-conf", "snake=0.6,rat=0.55,owl=0.55",
+              "--predator-frames", "5",
+              "--max-predator-area", "0.6"]
                     print(f"[AI] Dang khoi dong Edge AI (source={ai_source})...")
                     ai_supervisor = SupervisedProcess(
                         "AI", ai_cmd, ROOT_DIR / "ai" / "src", env=ai_env
