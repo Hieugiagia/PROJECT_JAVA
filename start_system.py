@@ -659,6 +659,36 @@ def resolve_ai_source(
     return None
 
 
+def wait_for_ai_source(
+    cli_source: str | None,
+    cam_ip: str | None,
+    allow_webcam: bool,
+    broker_host: str | None,
+    timeout: float = 60.0,
+    interval: float = 4.0,
+) -> str | None:
+    """Do lai nguon camera trong `timeout` giay truoc khi bo qua AI Edge.
+
+    ESP32-CAM can thoi gian boot + bat WiFi + mo cong :81, thuong cham hon may
+    tinh va cac container Docker. `resolve_ai_source` chi do mot lan, nen khi
+    duoc goi qua som no tra None va AI Edge bi bo qua ca phien chay: Dashboard
+    chi con khung "dang cho tin hieu camera" du camera da len mang vai giay sau.
+    """
+    deadline = time.monotonic() + timeout
+    attempt = 0
+    while True:
+        attempt += 1
+        source = resolve_ai_source(cli_source, cam_ip, allow_webcam, lan_host=broker_host)
+        if source:
+            if attempt > 1:
+                print(f"[AI] Da thay camera sau {attempt} lan do.")
+            return source
+        if time.monotonic() >= deadline:
+            return None
+        print(f"[AI] Chua thay ESP32-CAM (lan {attempt}); cho camera khoi dong roi do lai...")
+        time.sleep(interval)
+
+
 def _iter_mjpeg_frames(upstream, stop_event: threading.Event, keep_running):
     """Doc tung JPEG frame hoan chinh tu luong MJPEG multipart (ho tro Content-Length hoac SOI/EOI)."""
     buf = bytearray()
@@ -1191,6 +1221,13 @@ def main() -> int:
         if not args.no_ai:
             model_exists = (ROOT_DIR / "ai" / "models" / "best.pt").exists()
             ai_source = resolve_ai_source(args.ai_source, cam_ip, args.ai_webcam, lan_host=broker_host)
+            if not ai_source:
+                # ESP32-CAM khoi dong cham hon laptop va cac container: no phai
+                # boot, bat WiFi, roi moi bat :81. Neu chi do MOT lan ngay luc
+                # khoi dong thi cam chua kip online -> bo qua AI vinh vien, va
+                # Dashboard chi con khung "dang cho tin hieu camera". Do lai
+                # trong ~1 phut truoc khi ket luan la khong co camera.
+                ai_source = wait_for_ai_source(args.ai_source, cam_ip, args.ai_webcam, broker_host)
             if not model_exists:
                 if ai_source and str(ai_source).startswith(("http://", "https://")):
                     if not tcp_open("127.0.0.1", 8090, timeout=0.5):

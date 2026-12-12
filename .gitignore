@@ -64,6 +64,10 @@ BackEnd/run*.err.log
 FrontEnd/*.log
 start_system*.log
 sim*.log
+# Log cua AI Edge khi chay tay (ke ca script supervisor tam thoi)
+ai_sup*.log
+ai_run*.log
+_run_ai.py
 
 # System & Media
 .DS_Store

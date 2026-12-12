@@ -15,6 +15,7 @@ static bool camera_ready = false;
 static bool mdns_started = false;
 static bool wifi_ready_logged = false;
 static unsigned long frames_served = 0;
+static volatile bool stream_busy = false;
 static unsigned long last_wifi_check = 0;
 
 static Preferences camPrefs;
@@ -119,12 +120,37 @@ static esp_err_t stream_handler(httpd_req_t *req) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
+
+    // Chi mot client stream duoc phep chay. Truoc day handler chay `while(true)`
+    // khong bao gio tra ve, nen task httpd bi chiem vinh vien: client thu hai
+    // (Dashboard mo thang :81 khi Edge AI dang doc) treo du socket da bat tay,
+    // khong nhan duoc header nao. Trinh duyet coi do la loi, doi nguon, roi
+    // lap lai -> khung hinh nhay nhay ma khong bao gio len hinh.
+    //
+    // Gio client thu hai bi tu choi ngay va ro rang (503) thay vi treo. Khong
+    // chiem quyen cua client dang chay: neu hai client tranh nhau thi chung se
+    // duoi nhau lien tuc, dung la kieu "nhay" can tranh.
+    if (stream_busy) {
+        Serial.println("[STREAM] Da co client khac dang xem, tu choi ket noi moi");
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+        httpd_resp_send(req,
+                        "{\"error\":\"stream busy\",\"hint\":"
+                        "\"ESP32-CAM chi phuc vu 1 client; dung stream :8090 cua Edge AI\"}",
+                        HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+    stream_busy = true;
+    frames_served = 0;
+
     camera_fb_t *fb = NULL;
     esp_err_t res = ESP_OK;
     char part_buf[64];
 
     res = httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
     if (res != ESP_OK) {
+        stream_busy = false;
         return res;
     }
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -157,6 +183,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
         // and the socket stops draining.
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    stream_busy = false;
     return res;
 }
 
