@@ -335,6 +335,73 @@ def spawn_prefixed(tag: str, cmd: list[str], cwd: Path, env: dict[str, str] | No
     return proc
 
 
+class SupervisedProcess:
+    """Giu mot tien trinh song: tu khoi dong lai khi no chet bat thuong.
+
+    Vi sao can: ESP32-CAM reboot giua luc AI Edge dang doc stream lam FFmpeg
+    assert va thoat ngay trong native code (`Assertion pkt->stream_index ...
+    failed at libavformat/utils.c`). Do la assert cua C, Python khong bat duoc
+    bang try/except, nen watchdog trong LatestFrameReader cung khong cuu duoc.
+    Khong co supervisor thi ca pipeline dung im ma Dashboard van bao "dang phat
+    luong truc tiep", nguoi dung phai tu khoi dong lai.
+    """
+
+    BACKOFF_START_S = 3.0
+    BACKOFF_MAX_S = 60.0
+    STABLE_RUN_S = 60.0
+
+    def __init__(
+        self,
+        tag: str,
+        cmd: list[str],
+        cwd: Path,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self.tag = tag
+        self.cmd = cmd
+        self.cwd = cwd
+        self.env = env
+        self.proc: subprocess.Popen | None = None
+        self.stopped = threading.Event()
+        self.restarts = 0
+        self._thread = threading.Thread(target=self._run, name=f"sup-{tag}", daemon=True)
+
+    def start(self) -> "SupervisedProcess":
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        backoff = self.BACKOFF_START_S
+        while not self.stopped.is_set():
+            started = time.monotonic()
+            proc = spawn_prefixed(self.tag, self.cmd, self.cwd, env=self.env)
+            self.proc = proc
+
+            while not self.stopped.is_set() and proc.poll() is None:
+                time.sleep(0.5)
+
+            if self.stopped.is_set():
+                return
+
+            ran = time.monotonic() - started
+            # Chay du lau thi coi nhu da on dinh, cho phep khoi dong lai nhanh.
+            if ran >= self.STABLE_RUN_S:
+                backoff = self.BACKOFF_START_S
+            self.restarts += 1
+            print(
+                f"[{self.tag}] Tien trinh dung (ma {proc.returncode}) sau {ran:.0f}s;"
+                f" khoi dong lai sau {backoff:.0f}s (lan {self.restarts})",
+                flush=True,
+            )
+            self.stopped.wait(backoff)
+            backoff = min(backoff * 2, self.BACKOFF_MAX_S)
+
+    def stop(self) -> None:
+        self.stopped.set()
+        if self.proc is not None:
+            terminate_process_tree(self.proc)
+
+
 INFRA_PORTS = [
     ("EMQX MQTT", 1883),
     ("EMQX WebSocket", 8083),
@@ -1115,6 +1182,7 @@ def main() -> int:
 
         # 6. AI Edge / Live Camera Stream (:8090)
         ai_running = False
+        ai_supervisor: SupervisedProcess | None = None
         cam_relay_server: http.server.HTTPServer | None = None
         if args.restart:
             kill_listeners_on_port(8090)
@@ -1156,7 +1224,9 @@ def main() -> int:
                         ai_env["CAMERA_IP"] = cam_ip
                     ai_cmd = [sys.executable, "main.py", "--headless", "--web-stream", "--source", ai_source]
                     print(f"[AI] Dang khoi dong Edge AI (source={ai_source})...")
-                    managed_procs.append(spawn_prefixed("AI", ai_cmd, ROOT_DIR / "ai" / "src", env=ai_env))
+                    ai_supervisor = SupervisedProcess(
+                        "AI", ai_cmd, ROOT_DIR / "ai" / "src", env=ai_env
+                    ).start()
                     ai_running = True
 
         # 7. Tong ket & mo trinh duyet
@@ -1193,6 +1263,8 @@ def main() -> int:
     finally:
         stop_event.set()
         if not args.no_wait:
+            if "ai_supervisor" in locals() and ai_supervisor is not None:
+                ai_supervisor.stop()
             if "cam_relay_server" in locals() and cam_relay_server is not None:
                 try:
                     cam_relay_server.shutdown()
