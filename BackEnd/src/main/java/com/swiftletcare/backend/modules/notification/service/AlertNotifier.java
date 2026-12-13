@@ -18,6 +18,14 @@ public interface AlertNotifier {
     boolean sendImage(String imageUrl);
 
     /**
+     * Whether this channel has enough configuration to deliver at all. The UI uses
+     * it to hide channels that would only lead users into a dead end.
+     */
+    default boolean isConfigured() {
+        return true;
+    }
+
+    /**
      * Sends text followed by its snapshot, reporting success only when both were
      * accepted. Used by the operator-facing test endpoint.
      */

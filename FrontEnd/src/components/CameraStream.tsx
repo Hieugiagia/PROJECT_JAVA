@@ -2,19 +2,23 @@
 
 import { useEffect, useState } from "react";
 
-// Two sources are available on the LAN: the annotated AI stream on :8090 (with
-// the virtual counting line, only when the AI Edge is running) and the raw
-// ESP32-CAM MJPEG on :81. Prefer the annotated one and fall back to raw video, so
-// the panel still shows something when the AI process is not running.
-// Resolved lazily because `window` does not exist during server rendering.
+// ESP32-CAM chi phuc vu DUOC MOT client stream tai mot thoi diem: stream_handler
+// ben firmware co vong `while(true)` khong bao gio tra ve, nen task httpd bi
+// chiem vinh vien va client thu hai bi treo du TCP da bat tay.
+//
+// Vi vay Edge AI la client DUY NHAT cua :81, trinh duyet chi doc :8090 (stream
+// da ve vach dem). Neu trinh duyet cung mo :81 thi no tranh socket voi AI, ca
+// hai cung timeout -> component cu doi nguon lien tuc -> camera nhay nhay.
+//
+// Khi chua co best.pt, start_system.py van mo relay MJPEG tho tai :8090 nen
+// :8090 luon la endpoint duy nhat can dung.
 function streamUrls(): string[] {
   const configured = process.env.NEXT_PUBLIC_AI_STREAM_URL;
   const host =
     typeof window === "undefined" ? "localhost" : window.location.hostname;
   const protocol =
     typeof window === "undefined" ? "http:" : window.location.protocol;
-  const ai = configured || `${protocol}//${host}:8090/stream`;
-  return [ai, `${protocol}//${host}:81/stream`];
+  return [configured || `${protocol}//${host}:8090/stream`];
 }
 
 export default function CameraStream({
@@ -28,8 +32,13 @@ export default function CameraStream({
   const [retryCount, setRetryCount] = useState(0);
   const [reconnecting, setReconnecting] = useState(false);
   const [error, setError] = useState("");
-  // Which candidate (annotated AI stream, then raw camera) is on screen.
+  // Which candidate is on screen.
   const [sourceIndex, setSourceIndex] = useState(0);
+  // Tang dan khi lien tuc that bai: 2s, 4s, 8s ... 16s. Truoc day retry co dinh
+  // 2.5s nen khi Edge AI chua kip khoi dong, the camera cu thay anh -> loi ->
+  // thay anh, tao cam giac "nhay nhay" ma khong bao gio len hinh.
+  const [backoffMs, setBackoffMs] = useState(2000);
+  const MAX_BACKOFF_MS = 16000;
 
   useEffect(() => {
     const target = streamUrls()[0];
@@ -44,9 +53,9 @@ export default function CameraStream({
       setActiveUrl(target);
       setRetryCount((n) => n + 1);
       setReconnecting(false);
-    }, 2500);
+    }, backoffMs);
     return () => clearTimeout(timer);
-  }, [reconnecting, manualStop, inputUrl]);
+  }, [reconnecting, manualStop, inputUrl, backoffMs]);
 
   function toggleStream() {
     if (activeUrl || reconnecting) {
@@ -67,6 +76,7 @@ export default function CameraStream({
       setManualStop(false);
       setReconnecting(false);
       setError("");
+      setBackoffMs(2000);
       setRetryCount((n) => n + 1);
       setActiveUrl(url.toString());
     } catch {
@@ -95,6 +105,7 @@ export default function CameraStream({
             onLoad={() => {
               setError("");
               setReconnecting(false);
+              setBackoffMs(2000);
             }}
             onError={() => {
               if (manualStop) {
@@ -104,8 +115,8 @@ export default function CameraStream({
                 );
                 return;
               }
-              // Try the next source before giving up: annotated AI stream first,
-              // then the raw camera feed.
+              // Try the next source before giving up. Thuong chi co dung mot
+              // nguon (:8090) vi ESP32-CAM chi chiu duoc 1 client stream.
               const candidates = streamUrls();
               const next = sourceIndex + 1;
               if (next < candidates.length) {
@@ -118,6 +129,7 @@ export default function CameraStream({
               setSourceIndex(0);
               setActiveUrl("");
               setReconnecting(true);
+              setBackoffMs((ms) => Math.min(ms * 2, MAX_BACKOFF_MS));
               setError("Đang chờ tín hiệu camera, sẽ tự động kết nối lại...");
             }}
           />

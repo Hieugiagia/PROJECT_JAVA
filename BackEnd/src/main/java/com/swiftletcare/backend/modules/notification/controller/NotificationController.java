@@ -24,15 +24,18 @@ public class NotificationController {
     private final TelegramLinkService telegramLinkService;
     private final DiscordLinkService discordLinkService;
     private final DiscordNotificationService discordService;
+    private final com.swiftletcare.backend.modules.notification.service.DiscordBotService discordBotService;
 
     public NotificationController(TelegramNotificationService telegramService,
                                   TelegramLinkService telegramLinkService,
                                   DiscordLinkService discordLinkService,
-                                  DiscordNotificationService discordService) {
+                                  DiscordNotificationService discordService,
+                                  com.swiftletcare.backend.modules.notification.service.DiscordBotService discordBotService) {
         this.telegramService = telegramService;
         this.telegramLinkService = telegramLinkService;
         this.discordLinkService = discordLinkService;
         this.discordService = discordService;
+        this.discordBotService = discordBotService;
     }
 
     /**
@@ -91,9 +94,51 @@ public class NotificationController {
         return ResponseEntity.ok(java.util.Map.of("linked", false));
     }
 
+    /**
+     * Tells the Discord panel whether the bot is actually online and how to add it
+     * to a server. Without this the UI offers a link code that no bot can redeem.
+     */
+    @GetMapping("/discord/status")
+    public ResponseEntity<?> getDiscordStatus() {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("botReady", discordService.isConfigured());
+        body.put("inviteUrl", discordBotService.getInviteUrl());
+        return ResponseEntity.ok(body);
+    }
+
     @GetMapping("/discord/link-status")
     public ResponseEntity<?> getDiscordLinkStatus(@AuthenticationPrincipal UserDetailsImpl user) {
         return ResponseEntity.ok(java.util.Map.of("linked", discordLinkService.isLinked(user.getId())));
+    }
+
+    /**
+     * Sets the Discord bot token from the web UI and reconnects the bot.
+     *
+     * <p>Admin only: the token controls the bot for the whole deployment. The
+     * token is never echoed back, only whether the bot came online.
+     */
+    @PostMapping("/discord/token")
+    public ResponseEntity<?> setDiscordToken(@AuthenticationPrincipal UserDetailsImpl user,
+                                             @RequestBody Map<String, String> body) {
+        boolean admin = user.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+        if (!admin) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("success", false, "message", "Chi quan tri vien duoc cau hinh bot Discord"));
+        }
+        String token = body == null ? null : body.get("token");
+        if (token == null || token.isBlank()) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("success", false, "message", "Token khong duoc de trong"));
+        }
+        boolean connected = discordBotService.applyToken(token);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("success", connected);
+        result.put("botReady", connected);
+        result.put("message", connected
+                ? "Bot Discord da ket noi"
+                : "Khong ket noi duoc: kiem tra lai token hoac ket noi mang");
+        return connected ? ResponseEntity.ok(result) : ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(result);
     }
 
     @PostMapping("/discord/link-code")
@@ -102,6 +147,19 @@ public class NotificationController {
         return ResponseEntity.ok(java.util.Map.of(
                 "code", code,
                 "expiresInSeconds", DiscordLinkService.LINK_CODE_TTL_SECONDS));
+    }
+
+    /**
+     * Tells the UI which channels can actually deliver right now. Telegram needs a
+     * bot token plus a public webhook, so on a local install it is unavailable and
+     * showing its link panel would only confuse people into chasing a broken flow.
+     */
+    @GetMapping("/channels")
+    public ResponseEntity<?> availableChannels() {
+        Map<String, Object> channels = new LinkedHashMap<>();
+        channels.put("telegram", telegramService.isConfigured());
+        channels.put("discord", discordService.isConfigured());
+        return ResponseEntity.ok(channels);
     }
 
     @DeleteMapping("/discord/link")

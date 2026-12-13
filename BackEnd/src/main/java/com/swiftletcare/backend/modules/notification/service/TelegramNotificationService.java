@@ -112,6 +112,12 @@ public class TelegramNotificationService implements AlertNotifier {
         return true;
     }
 
+    /** Whether Telegram can deliver at all, so the UI can hide a channel that is off. */
+    @Override
+    public boolean isConfigured() {
+        return botToken != null && !botToken.isBlank();
+    }
+
     private boolean sendMessage(String method, Map<String, Object> body) {
         try {
             HttpHeaders headers = new HttpHeaders();

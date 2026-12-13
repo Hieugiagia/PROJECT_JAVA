@@ -36,4 +36,25 @@ BEGIN
         (4, 'May suoi',       'HEATER',     'OFF', 'AUTO', 1, 1),
         (5, 'Bao dong',       'ALARM',      'OFF', 'AUTO', 1, 1)
     ON CONFLICT (id) DO NOTHING;
+
+    -- A fresh clone has no accounts at all, so a teammate who pulls the repo and
+    -- runs start.bat lands on a login page with nothing to log in with. Seed one
+    -- owner account so the dashboard is reachable on first boot.
+    -- Email: demo@swiftletcare.vn    Password: Demo123456
+    -- BCrypt hash below matches that password. Change it in production.
+    -- Keyed on email, never on a fixed id: an existing database may already be
+    -- using id 1 for a real account, and forcing it would either fail or seize
+    -- someone else's row.
+    IF to_regclass('public.users') IS NOT NULL
+       AND to_regclass('public.user_roles') IS NOT NULL THEN
+        INSERT INTO users (email, full_name, password)
+        VALUES ('demo@swiftletcare.vn', 'Demo Owner',
+                '$2a$10$ROBbd2j5yuvbTu9RrLfE9uahDaEkZ.ormqwQ2duQsyxxTiAPIxj/6')
+        ON CONFLICT (email) DO NOTHING;
+
+        INSERT INTO user_roles (user_id, role_id)
+        SELECT u.id, 1 FROM users u
+        WHERE u.email = 'demo@swiftletcare.vn'
+        ON CONFLICT (user_id, role_id) DO NOTHING;
+    END IF;
 END $$;

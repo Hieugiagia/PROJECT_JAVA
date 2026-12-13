@@ -65,6 +65,9 @@ def parse_args():
                    help="Nguong rieng tung loai, vd: owl=0.6,rat=0.5,snake=0.55")
     p.add_argument("--min-predator-area", type=float, default=0.0003,
                    help="Hop bao thu san moi phai chiem it nhat ti le nay cua khung (loc nhieu nho)")
+    p.add_argument("--max-predator-area", type=float, default=0.6,
+                   help="Hop bao thu san moi khong duoc vuot qua ti le nay cua khung."
+                        " Vat o sat ong kinh (ban tay) chiem gan kin khung va hay bi doan nham")
     p.add_argument("--predator-frames", type=int, default=3, help="So khung LIEN TIEP phai thay moi bao")
     p.add_argument("--alert-cooldown", type=float, default=30.0, help="Giay toi thieu giua 2 canh bao cung loai")
     p.add_argument("--det-log", default=str(PROJECT / "data" / "detections_last.csv"),
@@ -165,7 +168,24 @@ def pick_source(arg):
 
 # --------------------------------------------------------------------------- doc camera
 class LatestFrameReader:
-    """Doc camera/stream o thread rieng, luon giu khung MOI NHAT va tu noi lai khi mat tin hieu."""
+    """Doc camera/stream o thread rieng, luon giu khung MOI NHAT va tu noi lai khi mat tin hieu.
+
+    Vi sao can watchdog: khi ESP32-CAM reboot giua chung, socket TCP van o trang
+    thai Established nhung khong bao gio co byte nao nua. Driver FFmpeg giu nguyen
+    loi goi cap.read() vo han, nen bo dem `fails` ben duoi khong bao gio tang va
+    camera khong bao gio duoc noi lai. Da thu cac cach "chuan":
+      - cv2.CAP_PROP_OPEN_TIMEOUT_MSEC / CAP_PROP_READ_TIMEOUT_MSEC
+      - OPENCV_FFMPEG_CAPTURE_OPTIONS=rw_timeout;...
+    Ca hai deu khong co tac dung tren ban OpenCV Windows nay (do treo van ~91s).
+    Cach duy nhat hieu qua la tu goi release() tu thread khac: no pha vo read()
+    dang treo va vong lap doc co co hoi mo lai ket noi.
+    """
+
+    # Bao lau khong co khung moi thi coi nhu socket da chet (giay).
+    STALL_TIMEOUT_SEC = 15
+    # Kiem tra TCP truoc khi de OpenCV mo stream: neu camera khong toi duoc thi
+    # VideoCapture se treo ~91s moi tra ve.
+    CONNECT_PROBE_SEC = 3
 
     def __init__(self, source):
         self.source = source
@@ -173,23 +193,88 @@ class LatestFrameReader:
         self.frame = None
         self.seq = 0
         self.stopped = False
+        self._cap = None
+        self._cap_lock = threading.Lock()
         threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self._watchdog, daemon=True).start()
+
+    def _endpoint(self):
+        """Tra ve (host, port) cho nguon http(s), hoac None neu khong ap dung."""
+        if not isinstance(self.source, str) or "://" not in self.source:
+            return None
+        try:
+            from urllib.parse import urlsplit
+            parts = urlsplit(self.source)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                return None
+            return parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            return None
+
+    def _reachable(self):
+        endpoint = self._endpoint()
+        if endpoint is None:
+            return True
+        import socket
+        try:
+            with socket.create_connection(endpoint, timeout=self.CONNECT_PROBE_SEC):
+                return True
+        except OSError:
+            return False
+
+    def _watchdog(self):
+        last_seq = -1
+        last_change = time.monotonic()
+        while not self.stopped:
+            time.sleep(1)
+            with self.lock:
+                seq = self.seq
+            now = time.monotonic()
+            if seq != last_seq:
+                last_seq, last_change = seq, now
+                continue
+            if now - last_change < self.STALL_TIMEOUT_SEC:
+                continue
+            last_change = now
+            with self._cap_lock:
+                cap = self._cap
+            if cap is None:
+                continue
+            print(f"[CAM] Khong co khung moi trong {self.STALL_TIMEOUT_SEC}s,"
+                  " ngat ket noi de noi lai...")
+            try:
+                cap.release()      # pha vo cap.read() dang treo
+            except Exception:
+                pass
 
     def _run(self):
         while not self.stopped:
+            if not self._reachable():
+                print("[CAM] Khong toi duoc camera, thu lai sau 3s...")
+                time.sleep(3)
+                continue
+
             cap = cv2.VideoCapture(self.source)
             if not cap.isOpened():
                 print("[CAM] Khong mo duoc camera, thu lai sau 3s...")
+                cap.release()
                 time.sleep(3)
                 continue
+            with self._cap_lock:
+                self._cap = cap
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             print("[CAM] Da ket noi camera")
             fails = 0
             while not self.stopped:
-                ok, frame = cap.read()
+                try:
+                    ok, frame = cap.read()
+                except Exception:
+                    ok, frame = False, None
                 if not ok:
                     fails += 1
-                    if fails > 30:
+                    # Watchdog co the vua release() cap nay; doc lai se that bai
+                    # nhanh nen nguong thap la du de thoat ra mo ket noi moi.
+                    if fails > 10:
                         print("[CAM] Mat tin hieu, ket noi lai...")
                         break
                     time.sleep(0.02)
@@ -197,7 +282,12 @@ class LatestFrameReader:
                 fails = 0
                 with self.lock:
                     self.frame, self.seq = frame, self.seq + 1
-            cap.release()
+            with self._cap_lock:
+                self._cap = None
+            try:
+                cap.release()
+            except Exception:
+                pass
             time.sleep(2)
 
     def read(self):
@@ -206,6 +296,81 @@ class LatestFrameReader:
 
     def stop(self):
         self.stopped = True
+
+
+# --------------------------------------------------------------------------- lop ve dung chung
+class LiveOverlay:
+    """Trang thai ve dung chung giua vong SUY LUAN (cham) va vong PHAT VIDEO (nhanh).
+
+    Vi sao can: model.track tren CPU ton 150-360ms moi khung (da do), trong khi
+    camera tra khung moi ~10-15 fps. Khi suy luan va phat video nam chung mot vong
+    lap thi video bi kep xuong dung bang toc do suy luan (1-2 fps) -> hinh giat.
+    Tach ra: video phat theo nhip camera, hop bao chi cap nhat moi khi suy luan xong.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._snap = ([], [], None)
+
+    def publish(self, boxes, hud, line):
+        with self._lock:
+            self._snap = (boxes, hud, line)
+
+    def snapshot(self):
+        with self._lock:
+            return self._snap
+
+    @staticmethod
+    def draw(canvas, snap):
+        """Ve cac hinh da chuan bi len canvas (khong sua du lieu dung chung)."""
+        boxes, hud, line = snap
+        if line:
+            k = line["k"]
+            cv2.line(canvas, line["p1"], line["p2"], (0, 255, 255), max(2, int(2 * k)))
+            cv2.circle(canvas, line["p1"], int(6 * k), (0, 255, 255), -1)
+            cv2.circle(canvas, line["p2"], int(6 * k), (0, 255, 255), -1)
+            cv2.arrowedLine(canvas, line["arrow"][0], line["arrow"][1], (0, 255, 0),
+                            max(2, int(3 * k)), tipLength=0.35)
+            cv2.putText(canvas, "IN", line["in_xy"], cv2.FONT_HERSHEY_SIMPLEX, 0.7 * k, (0, 255, 0), 2)
+            for trail in line["trails"]:
+                cv2.polylines(canvas, [trail], False, (255, 200, 0), 1)
+        for x1, y1, x2, y2, label, color, th in boxes:
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), color, th)
+            cv2.putText(canvas, label, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+        for text, xy, scale, color, th in hud:
+            cv2.putText(canvas, text, xy, cv2.FONT_HERSHEY_SIMPLEX, scale, color, th)
+        return canvas
+
+
+def start_video_pump(reader, ai_stream, overlay, stop_event):
+    """Phat video theo nhip camera, doc overlay moi nhat do vong suy luan de lai."""
+
+    def run():
+        last_seq = -1
+        fps, t_prev = 0.0, time.monotonic()
+        while not stop_event.is_set():
+            seq, frame = reader.read()
+            if frame is None or seq == last_seq:
+                time.sleep(0.005)
+                continue
+            last_seq = seq
+            canvas = frame.copy()
+            LiveOverlay.draw(canvas, overlay.snapshot())
+
+            now = time.monotonic()
+            dt = now - t_prev
+            t_prev = now
+            fps = 0.9 * fps + 0.1 * (1 / dt) if dt > 0 else fps
+            h = canvas.shape[0]
+            k = max(1.0, h / 720)
+            cv2.putText(canvas, f"VIDEO {fps:.1f}fps", (10, int(92 * k)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6 * k, (0, 255, 0), 2)
+
+            ai_stream.update_frame(canvas)
+
+    t = threading.Thread(target=run, name="video-pump", daemon=True)
+    t.start()
+    return t
 
 
 # --------------------------------------------------------------------------- ve vach ao
@@ -304,7 +469,9 @@ def main():
     use_half, device_label = describe_device(args.device, args.half)
     conf_swiftlet = args.conf if args.conf is not None else args.conf_swiftlet
     pflt = PredatorFilter(parse_conf_map(args.predator_conf), default_conf=args.conf_predator,
-                          min_area_ratio=args.min_predator_area, streak_needed=args.predator_frames,
+                          min_area_ratio=args.min_predator_area,
+                          max_area_ratio=args.max_predator_area,
+                          streak_needed=args.predator_frames,
                           cooldown_s=args.alert_cooldown)
     model_conf = max(0.01, min(conf_swiftlet, pflt.min_threshold()))   # san cua model, loc tiep theo tung loai
     track_kw = dict(persist=True, tracker=tracker, conf=model_conf, imgsz=args.imgsz, verbose=False)
@@ -364,6 +531,8 @@ def main():
     print("Bat dau. Dung cac NUT o day cua so: VE LAI VACH / RESET IN-OUT / THOAT")
 
     ai_stream = None
+    overlay = LiveOverlay()
+    stop_event = threading.Event()
 
     try:
         if args.web_stream:
@@ -381,6 +550,9 @@ def main():
                 f"[AI STREAM] Health: "
                 f"http://{args.stream_host}:{ai_stream.port}/health"
             )
+            if reader is not None:
+                start_video_pump(reader, ai_stream, overlay, stop_event)
+                print("[AI STREAM] Video phat theo nhip camera; AI cap nhat hop bao rieng")
 
         while True:
             if reader:
@@ -434,7 +606,7 @@ def main():
                 acc[key] += res.speed.get(key, 0.0)
             k = max(1.0, h / 720)             # chu/net ve to len theo do phan giai
             tnow = (frame_no / src_fps) if src_fps else time.time()   # giay: theo video hoac dong ho
-            pred_dets, birds_now = [], 0
+            pred_dets, birds_now, box_overlay = [], 0, []
             b = res.boxes
             if b is not None and len(b):
                 xyxy = b.xyxy.cpu().numpy()
@@ -455,9 +627,9 @@ def main():
                     elif cf < conf_swiftlet:
                         continue                      # chim duoi nguong dem chim
                     color = COLORS.get(name.lower(), (255, 160, 0))
-                    cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, max(2, int(2 * k)))
-                    cv2.putText(frame, f"{name} {tid if tid is not None else ''} {cf:.0%}",
-                                (int(x1), max(15, int(y1) - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * k, color, 1)
+                    box_overlay.append((int(x1), int(y1), int(x2), int(y2),
+                                        f"{name} {tid if tid is not None else ''} {cf:.0%}",
+                                        color, max(2, int(2 * k))))
                     if c in swiftlet_ids:
                         birds_now += 1
                         n_det += 1
@@ -490,53 +662,55 @@ def main():
                 cv2.imwrite(str(snap), frame)
                 event_id = str(uuid4())
                 print(f"[CANH BAO] Phat hien {real} ({al['confidence']:.0%}) -> {snap.name}")
+                # Gui anh cung luc voi canh bao: doi them mot vong upload S3 (~50ms)
+                # de snapshotKey co ngay trong tin dau tien. Truoc day key duoc bo
+                # sung bang mot tin alert-image rieng, va neu tin do roi thi canh
+                # bao khong bao gio co anh du anh da nam tren S3.
+                snapshot_key = None
+                if snapshot_storage:
+                    snapshot_key = snapshot_storage.upload(snap, args.camera_id, event_id)
+                    if snapshot_key is None:
+                        print(f"[S3] Giu anh local cho {event_id}: {snap.name}")
                 pub.publish("alert", {
                     "eventId": event_id, "type": "predator", "class": real,
-                    "confidence": round(al["confidence"], 3), "snapshotKey": None,
+                    "confidence": round(al["confidence"], 3), "snapshotKey": snapshot_key,
                     "ts": datetime.now(VIETNAM_TZ).isoformat()})
-                if snapshot_storage:
-                    def image_uploaded(key, eid=event_id):
-                        pub.publish("alert-image", {"eventId": eid, "snapshotKey": key,
-                                                    "ts": datetime.now(VIETNAM_TZ).isoformat()})
-
-                    def image_failed(exc, eid=event_id):
-                        print(f"[S3] Upload alert {eid} loi, giu anh local de retry: {exc}")
-
-                    snapshot_storage.submit(snap, args.camera_id, event_id, image_uploaded, image_failed)
 
             # ---- ve vach + HUD
             ip1 = (int(counter.p1[0]), int(counter.p1[1]))
             ip2 = (int(counter.p2[0]), int(counter.p2[1]))
-            cv2.line(frame, ip1, ip2, (0, 255, 255), max(2, int(2 * k)))
-            cv2.circle(frame, ip1, int(6 * k), (0, 255, 255), -1)
-            cv2.circle(frame, ip2, int(6 * k), (0, 255, 255), -1)
             mx, my = (counter.p1[0] + counter.p2[0]) / 2, (counter.p1[1] + counter.p2[1]) / 2
             nx = -counter._dy / counter._len * counter.in_side
             ny = counter._dx / counter._len * counter.in_side
-            cv2.arrowedLine(frame, (int(mx), int(my)), (int(mx + nx * 50 * k), int(my + ny * 50 * k)),
-                            (0, 255, 0), max(2, int(3 * k)), tipLength=0.35)    # mui ten = huong VAO
-            cv2.putText(frame, "IN", (int(mx + nx * 60 * k) + 6, int(my + ny * 60 * k)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7 * k, (0, 255, 0), 2)
-            for st in counter.tracks.values():
-                if len(st.trail) > 1:
-                    cv2.polylines(frame, [np.array(st.trail, dtype=np.int32)], False, (255, 200, 0), 1)
             dt = now - t_prev
             t_prev = now
             fps = 0.9 * fps + 0.1 * (1 / dt) if dt > 0 else fps
-            cv2.putText(frame, f"IN {counter.in_count}  OUT {counter.out_count}  CON LAI {counter.current}"
-                        f"  FPS {fps:.1f}", (10, int(30 * k)), cv2.FONT_HERSHEY_SIMPLEX, 0.8 * k,
-                        (0, 255, 255), max(2, int(2 * k)))
-            cv2.putText(frame, f"Chim thay: {birds_now} | ID da theo doi: {len(track_ids)}",
-                        (10, int(62 * k)), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * k, (255, 255, 255), 2)
+            overlay.publish(
+                box_overlay,
+                [(f"IN {counter.in_count}  OUT {counter.out_count}  CON LAI {counter.current}"
+                  f"  AI {fps:.1f}fps", (10, int(30 * k)), 0.8 * k, (0, 255, 255), max(2, int(2 * k))),
+                 (f"Chim thay: {birds_now} | ID da theo doi: {len(track_ids)}",
+                  (10, int(62 * k)), 0.6 * k, (255, 255, 255), 2)],
+                {
+                    "k": k, "p1": ip1, "p2": ip2,
+                    "arrow": ((int(mx), int(my)), (int(mx + nx * 50 * k), int(my + ny * 50 * k))),
+                    "in_xy": (int(mx + nx * 60 * k) + 6, int(my + ny * 60 * k)),
+                    "trails": [np.array(st.trail, dtype=np.int32)
+                               for st in counter.tracks.values() if len(st.trail) > 1],
+                },
+            )
 
             if now - last_hb > 10:
                 last_hb = now
                 pub.publish("heartbeat", {"fps": round(fps, 1), "in": counter.in_count,
                                           "out": counter.out_count, "current": counter.current,
                                           "ts": datetime.now(VIETNAM_TZ).isoformat()}, qos=0)
-            if ai_stream is not None:
-                ai_stream.update_frame(frame)
+            if ai_stream is not None and reader is None:
+                # Nguon la file video: khong co thread doc camera nen phat ngay tai day.
+                ai_stream.update_frame(LiveOverlay.draw(raw.copy(), overlay.snapshot()))
             if not args.headless:
+                # Cua so desktop cung ve tu overlay de hinh khop voi luong web stream.
+                frame = LiveOverlay.draw(raw.copy(), overlay.snapshot())
                 s = fit_scale(w, h)
                 dw, dh = int(w * s), int(h * s)
                 if bar_size != (dw, dh):
@@ -587,6 +761,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         if ai_stream is not None:
             ai_stream.stop()
         elapsed = max(time.time() - t_start, 1e-6)

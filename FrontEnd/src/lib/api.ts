@@ -122,6 +122,13 @@ export const authApi = {
 };
 
 export const telegramApi = {
+  async channels(): Promise<{ telegram: boolean; discord: boolean }> {
+    const res = await fetch(`${API_BASE_URL}/notification/channels`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new Error("Không kiểm tra được kênh thông báo");
+    return res.json();
+  },
   async linkStatus(): Promise<{ linked: boolean }> {
     const res = await fetch(`${API_BASE_URL}/notification/telegram/link-status`, {
       headers: authHeaders(),
@@ -149,6 +156,25 @@ export const telegramApi = {
   },
 };
 export const discordApi = {
+  async status(): Promise<{ botReady: boolean; inviteUrl: string | null }> {
+    const res = await fetch(`${API_BASE_URL}/notification/discord/status`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new Error("Không kiểm tra được trạng thái bot Discord");
+    return res.json();
+  },
+  async setToken(token: string): Promise<{ success: boolean; botReady: boolean; message: string }> {
+    const res = await fetch(`${API_BASE_URL}/notification/discord/token`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(body?.message || "Không cấu hình được token bot Discord");
+    }
+    return body;
+  },
   async linkStatus(): Promise<{ linked: boolean }> {
     const res = await fetch(`${API_BASE_URL}/notification/discord/link-status`, {
       headers: authHeaders(),

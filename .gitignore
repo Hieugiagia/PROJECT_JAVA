@@ -55,6 +55,10 @@ firmware/*/src/*.local.h
 .env.local
 FrontEnd/.env.local
 ai/.env
+# Keep the templates so a fresh clone knows every variable it can set.
+!BackEnd/.env.example
+!ai/.env.example
+!FrontEnd/.env.example
 ai/src/*.log
 
 # Local run logs from start_system.py / manual dev runs
@@ -64,6 +68,10 @@ BackEnd/run*.err.log
 FrontEnd/*.log
 start_system*.log
 sim*.log
+# Log cua AI Edge khi chay tay (ke ca script supervisor tam thoi)
+ai_sup*.log
+ai_run*.log
+_run_ai.py
 
 # System & Media
 .DS_Store

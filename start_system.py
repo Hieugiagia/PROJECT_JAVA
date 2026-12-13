@@ -92,6 +92,56 @@ def backend_is_ready() -> bool:
 FRONTEND_PORT = 3000
 
 
+def ask_for_discord_token(env_path: Path) -> None:
+    """Hoi token Discord khi BackEnd/.env chua co, de bot Discord hoat dong duoc.
+
+    Vi sao can: .env bi git-ignore nen thanh vien moi pull ve se co token trong.
+    Khong co token thi bot khong khoi dong, lenh /link khong ton tai, va viec lien
+    ket tai khoan khong bao gio thanh cong du da dang nhap dung.
+    """
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    except OSError:
+        return
+
+    def current() -> str:
+        for line in lines:
+            if line.strip().startswith("DISCORD_BOT_TOKEN="):
+                return line.split("=", 1)[1].strip()
+        return ""
+
+    if current():
+        return
+    if os.environ.get("SWIFTLET_SKIP_AUTO_CONFIG", "").lower() in ("1", "true", "yes"):
+        return
+    if not sys.stdin or not sys.stdin.isatty():
+        return
+
+    print("\n[Discord] Chua co DISCORD_BOT_TOKEN trong BackEnd/.env.")
+    print("  Tao bot tai https://discord.com/developers/applications -> Bot -> Reset Token")
+    token = input("  Dan token (Enter de bo qua, co the cau hinh sau trong web): ").strip()
+    if not token:
+        print("  [Discord] Bo qua; bot Discord se tat cho den khi co token.")
+        return
+
+    replacement = f"DISCORD_BOT_TOKEN={token}"
+    updated = []
+    replaced = False
+    for line in lines:
+        if line.strip().startswith("DISCORD_BOT_TOKEN="):
+            updated.append(replacement)
+            replaced = True
+        else:
+            updated.append(line)
+    if not replaced:
+        updated.append(replacement)
+    try:
+        env_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+        print("  [Discord] Da luu token vao BackEnd/.env")
+    except OSError as exc:
+        print(f"  [Discord] Khong ghi duoc BackEnd/.env ({exc})")
+
+
 def frontend_is_ready() -> bool:
     """True only when the default frontend port is serving THIS dashboard."""
     return frontend_ready_on(FRONTEND_PORT)
@@ -333,6 +383,73 @@ def spawn_prefixed(tag: str, cmd: list[str], cwd: Path, env: dict[str, str] | No
 
     threading.Thread(target=pump, name=f"log-{tag}", daemon=True).start()
     return proc
+
+
+class SupervisedProcess:
+    """Giu mot tien trinh song: tu khoi dong lai khi no chet bat thuong.
+
+    Vi sao can: ESP32-CAM reboot giua luc AI Edge dang doc stream lam FFmpeg
+    assert va thoat ngay trong native code (`Assertion pkt->stream_index ...
+    failed at libavformat/utils.c`). Do la assert cua C, Python khong bat duoc
+    bang try/except, nen watchdog trong LatestFrameReader cung khong cuu duoc.
+    Khong co supervisor thi ca pipeline dung im ma Dashboard van bao "dang phat
+    luong truc tiep", nguoi dung phai tu khoi dong lai.
+    """
+
+    BACKOFF_START_S = 3.0
+    BACKOFF_MAX_S = 60.0
+    STABLE_RUN_S = 60.0
+
+    def __init__(
+        self,
+        tag: str,
+        cmd: list[str],
+        cwd: Path,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self.tag = tag
+        self.cmd = cmd
+        self.cwd = cwd
+        self.env = env
+        self.proc: subprocess.Popen | None = None
+        self.stopped = threading.Event()
+        self.restarts = 0
+        self._thread = threading.Thread(target=self._run, name=f"sup-{tag}", daemon=True)
+
+    def start(self) -> "SupervisedProcess":
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        backoff = self.BACKOFF_START_S
+        while not self.stopped.is_set():
+            started = time.monotonic()
+            proc = spawn_prefixed(self.tag, self.cmd, self.cwd, env=self.env)
+            self.proc = proc
+
+            while not self.stopped.is_set() and proc.poll() is None:
+                time.sleep(0.5)
+
+            if self.stopped.is_set():
+                return
+
+            ran = time.monotonic() - started
+            # Chay du lau thi coi nhu da on dinh, cho phep khoi dong lai nhanh.
+            if ran >= self.STABLE_RUN_S:
+                backoff = self.BACKOFF_START_S
+            self.restarts += 1
+            print(
+                f"[{self.tag}] Tien trinh dung (ma {proc.returncode}) sau {ran:.0f}s;"
+                f" khoi dong lai sau {backoff:.0f}s (lan {self.restarts})",
+                flush=True,
+            )
+            self.stopped.wait(backoff)
+            backoff = min(backoff * 2, self.BACKOFF_MAX_S)
+
+    def stop(self) -> None:
+        self.stopped.set()
+        if self.proc is not None:
+            terminate_process_tree(self.proc)
 
 
 INFRA_PORTS = [
@@ -590,6 +707,36 @@ def resolve_ai_source(
     if allow_webcam:
         return "0"
     return None
+
+
+def wait_for_ai_source(
+    cli_source: str | None,
+    cam_ip: str | None,
+    allow_webcam: bool,
+    broker_host: str | None,
+    timeout: float = 60.0,
+    interval: float = 4.0,
+) -> str | None:
+    """Do lai nguon camera trong `timeout` giay truoc khi bo qua AI Edge.
+
+    ESP32-CAM can thoi gian boot + bat WiFi + mo cong :81, thuong cham hon may
+    tinh va cac container Docker. `resolve_ai_source` chi do mot lan, nen khi
+    duoc goi qua som no tra None va AI Edge bi bo qua ca phien chay: Dashboard
+    chi con khung "dang cho tin hieu camera" du camera da len mang vai giay sau.
+    """
+    deadline = time.monotonic() + timeout
+    attempt = 0
+    while True:
+        attempt += 1
+        source = resolve_ai_source(cli_source, cam_ip, allow_webcam, lan_host=broker_host)
+        if source:
+            if attempt > 1:
+                print(f"[AI] Da thay camera sau {attempt} lan do.")
+            return source
+        if time.monotonic() >= deadline:
+            return None
+        print(f"[AI] Chua thay ESP32-CAM (lan {attempt}); cho camera khoi dong roi do lai...")
+        time.sleep(interval)
 
 
 def _iter_mjpeg_frames(upstream, stop_event: threading.Event, keep_running):
@@ -1036,6 +1183,7 @@ def main() -> int:
         if not be_env.exists() and be_env_example.exists():
             shutil.copyfile(be_env_example, be_env)
             print("[BE] Da tao BackEnd/.env tu .env.example")
+        ask_for_discord_token(be_env)
 
         if args.restart:
             kill_listeners_on_port(8080)
@@ -1115,6 +1263,7 @@ def main() -> int:
 
         # 6. AI Edge / Live Camera Stream (:8090)
         ai_running = False
+        ai_supervisor: SupervisedProcess | None = None
         cam_relay_server: http.server.HTTPServer | None = None
         if args.restart:
             kill_listeners_on_port(8090)
@@ -1123,6 +1272,13 @@ def main() -> int:
         if not args.no_ai:
             model_exists = (ROOT_DIR / "ai" / "models" / "best.pt").exists()
             ai_source = resolve_ai_source(args.ai_source, cam_ip, args.ai_webcam, lan_host=broker_host)
+            if not ai_source:
+                # ESP32-CAM khoi dong cham hon laptop va cac container: no phai
+                # boot, bat WiFi, roi moi bat :81. Neu chi do MOT lan ngay luc
+                # khoi dong thi cam chua kip online -> bo qua AI vinh vien, va
+                # Dashboard chi con khung "dang cho tin hieu camera". Do lai
+                # trong ~1 phut truoc khi ket luan la khong co camera.
+                ai_source = wait_for_ai_source(args.ai_source, cam_ip, args.ai_webcam, broker_host)
             if not model_exists:
                 if ai_source and str(ai_source).startswith(("http://", "https://")):
                     if not tcp_open("127.0.0.1", 8090, timeout=0.5):
@@ -1154,9 +1310,17 @@ def main() -> int:
                     ai_env.setdefault("S3_BUCKET", "swiftlet-alerts")
                     if cam_ip:
                         ai_env["CAMERA_IP"] = cam_ip
-                    ai_cmd = [sys.executable, "main.py", "--headless", "--web-stream", "--source", ai_source]
+                    ai_cmd = [sys.executable, "main.py", "--headless", "--web-stream",
+              "--source", ai_source,
+              # Video da duoc tach khoi suy luan (video pump rieng) nen giu imgsz
+              # mac dinh 640 de nhan dien vat nho chinh xac hon.
+              "--predator-conf", "snake=0.6,rat=0.55,owl=0.55",
+              "--predator-frames", "5",
+              "--max-predator-area", "0.6"]
                     print(f"[AI] Dang khoi dong Edge AI (source={ai_source})...")
-                    managed_procs.append(spawn_prefixed("AI", ai_cmd, ROOT_DIR / "ai" / "src", env=ai_env))
+                    ai_supervisor = SupervisedProcess(
+                        "AI", ai_cmd, ROOT_DIR / "ai" / "src", env=ai_env
+                    ).start()
                     ai_running = True
 
         # 7. Tong ket & mo trinh duyet
@@ -1193,6 +1357,8 @@ def main() -> int:
     finally:
         stop_event.set()
         if not args.no_wait:
+            if "ai_supervisor" in locals() and ai_supervisor is not None:
+                ai_supervisor.stop()
             if "cam_relay_server" in locals() and cam_relay_server is not None:
                 try:
                     cam_relay_server.shutdown()

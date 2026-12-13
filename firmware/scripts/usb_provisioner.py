@@ -82,17 +82,26 @@ def build_config_command(
     *,
     role: str | None,
     wifi_ssid: str,
-    wifi_password: str,
+    wifi_password: str | None,
     broker_host: str,
     broker_port: int = 1883,
     force_reconnect: bool = False,
 ) -> str:
+    """Dung lenh cau hinh NVS cho firmware.
+
+    `wifi_password=None` nghia la "khong biet mat khau": khi do phai BO HAN khoa
+    `wifiPassword` khoi JSON. Neu gui `null`, firmware doc ra chuoi rong, thay
+    khac mat khau dang luu va ghi de bang "" -> bo mach mat Wi-Fi cho toi khi
+    cam USB nap lai. Mat khau rong that (mang mo) van phai gui duoc, nen chi
+    None moi bi bo qua.
+    """
     payload: dict[str, object] = {
         "wifiSsid": wifi_ssid,
-        "wifiPassword": wifi_password,
         "save": True,
         "reconnect": force_reconnect,
     }
+    if wifi_password is not None:
+        payload["wifiPassword"] = wifi_password
     if role != "esp32-cam":
         payload["mqttHost"] = broker_host
         payload["mqttPort"] = broker_port
@@ -185,7 +194,7 @@ def probe_and_provision_port(
     description: str,
     *,
     wifi_ssid: str,
-    wifi_password: str,
+    wifi_password: str | None,
     broker_host: str,
     broker_port: int = 1883,
     force: bool = False,
@@ -375,7 +384,7 @@ def probe_and_provision_port(
 def provision_all_usb_devices(
     *,
     wifi_ssid: str,
-    wifi_password: str,
+    wifi_password: str | None,
     broker_host: str,
     broker_port: int = 1883,
     force: bool = False,
@@ -432,9 +441,12 @@ if __name__ == "__main__":
         sys.exit(flash_firmware(repo, args.flash, args.port))
 
     net = slc.resolve_local_network(interactive=False, auto_confirm=True)
+    net_password = net.get("wifi_password")
+    if net_password is not None:
+        net_password = str(net_password)
     res_list, warnings = provision_all_usb_devices(
         wifi_ssid=str(net["wifi_ssid"]),
-        wifi_password=str(net["wifi_password"]),
+        wifi_password=net_password,
         broker_host=str(net["broker_host"]),
         broker_port=int(net["broker_port"]),
         force=args.force,

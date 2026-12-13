@@ -28,10 +28,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Service
 public class DiscordBotService extends ListenerAdapter {
     private static final Logger log = LoggerFactory.getLogger(DiscordBotService.class);
-    private final String botToken;
     private final DiscordLinkService linkService;
     private final Environment environment;
     private final AtomicBoolean ready = new AtomicBoolean();
+    private volatile String botToken;
     private volatile JDA jda;
 
     public DiscordBotService(@Value("${discord.bot.token:}") String botToken,
@@ -52,6 +52,11 @@ public class DiscordBotService extends ListenerAdapter {
             log.warn("Discord bot token is not configured; Discord notifications are disabled");
             return;
         }
+        connect();
+    }
+
+    /** Connects (or reconnects) the bot with the current token; never throws. */
+    private void connect() {
         try {
             jda = JDABuilder.createDefault(botToken,
                             GatewayIntent.GUILD_MESSAGES,
@@ -66,6 +71,39 @@ public class DiscordBotService extends ListenerAdapter {
             log.error("Could not start the Discord bot; Discord alerts are disabled ({})",
                     exception.getClass().getSimpleName(), exception);
         }
+    }
+
+    /**
+     * Applies a token entered in the web UI and reconnects the bot immediately.
+     *
+     * <p>The token is held in memory only: the UI flow exists so a member can get
+     * the bot online without editing {@code BackEnd/.env}, which is git-ignored and
+     * therefore empty on a fresh clone.
+     *
+     * @return true when the bot accepted the token and came online
+     */
+    public synchronized boolean applyToken(String token) {
+        if (token == null || token.isBlank()) return false;
+        String trimmed = token.trim();
+        if (trimmed.equals(botToken) && getReadyJda() != null) return true;
+        stop();
+        botToken = trimmed;
+        connect();
+        // JDA connects asynchronously; give it a moment so the UI can report a result.
+        for (int i = 0; i < 100 && !ready.get(); i++) {
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return ready.get();
+    }
+
+    /** True when a token is present, without exposing the token itself. */
+    public boolean hasToken() {
+        return botToken != null && !botToken.isBlank();
     }
 
     @Override
@@ -155,6 +193,37 @@ public class DiscordBotService extends ListenerAdapter {
 
     public JDA getReadyJda() {
         return ready.get() ? jda : null;
+    }
+
+    /**
+     * Invite link for the bot, built from the token so no extra config is needed.
+     *
+     * <p>A Discord bot token starts with the base64url-encoded application id, so
+     * the id can be recovered locally. Without this link a new member has no way
+     * to get the bot into their server and {@code /link} never becomes available.
+     *
+     * @return the OAuth2 invite URL, or {@code null} when no usable token is set
+     */
+    public String getInviteUrl() {
+        String applicationId = applicationId();
+        if (applicationId == null) return null;
+        // 2048 = Send Messages; the slash commands come from the commands scope.
+        return "https://discord.com/oauth2/authorize?client_id=" + applicationId
+                + "&scope=bot%20applications.commands&permissions=2048";
+    }
+
+    private String applicationId() {
+        if (botToken == null || botToken.isBlank()) return null;
+        String encoded = botToken.split("\\.", 2)[0];
+        try {
+            String padded = encoded + "=".repeat((4 - encoded.length() % 4) % 4);
+            String id = new String(java.util.Base64.getUrlDecoder().decode(padded),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            return id.matches("\\d{5,}") ? id : null;
+        } catch (IllegalArgumentException exception) {
+            log.warn("Discord bot token is malformed; invite link is unavailable");
+            return null;
+        }
     }
 
     @PreDestroy

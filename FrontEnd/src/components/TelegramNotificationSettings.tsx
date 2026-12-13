@@ -6,12 +6,34 @@ import { telegramApi } from "../lib/api";
 export default function TelegramNotificationSettings() {
   const [linked, setLinked] = useState(false);
   const [loading, setLoading] = useState(true);
+  // Telegram needs a bot token plus a public webhook. On a local install it is
+  // off, and showing the link flow would send people hunting for a bot that will
+  // never reply, so the panel hides itself instead.
+  const [available, setAvailable] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [code, setCode] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
+    let active = true;
+    telegramApi
+      .channels()
+      .then((channels) => {
+        if (!active) return;
+        setAvailable(channels.telegram);
+        if (!channels.telegram) setLoading(false);
+      })
+      .catch(() => {
+        if (active) setAvailable(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (available !== true) return;
     let active = true;
     telegramApi
       .linkStatus()
@@ -27,7 +49,7 @@ export default function TelegramNotificationSettings() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [available]);
 
   async function createCode() {
     setBusy(true);
@@ -78,6 +100,10 @@ export default function TelegramNotificationSettings() {
       setBusy(false);
     }
   }
+
+  // Telegram stays hidden until we know it can deliver; a half-configured channel
+  // is worse than no channel because it silently swallows alerts.
+  if (available === false) return null;
 
   return (
     <section className="panel" style={{ maxWidth: 720 }}>

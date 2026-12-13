@@ -37,6 +37,14 @@ class AlertTest(unittest.TestCase):
         tiny = ("Snake", 0.9, 0.0001)
         self.assertEqual(run(f(), [[tiny]] * 5), [])
 
+    def test_max_area_filters_objects_glued_to_lens(self):
+        # Ban tay dua sat ong kinh: model doan "Snake" voi hop bao gan kin khung.
+        huge = ("Snake", 0.9, 0.95)
+        self.assertEqual(run(f(), [[huge]] * 5), [])
+        # Cung do tin cay nhung hop bao vua phai -> van bao.
+        ok = ("Snake", 0.9, 0.05)
+        self.assertEqual(len(run(f(), [[ok]] * 3)), 1)
+
     def test_cooldown(self):
         flt = f()
         a = run(flt, [[OWL]] * 10)                       # ~0.4s: chi 1 canh bao

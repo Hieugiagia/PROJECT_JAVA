@@ -92,6 +92,12 @@ public class DiscordNotificationService implements AlertNotifier {
         return "Discord";
     }
 
+    /** Discord needs a ready gateway connection before it can deliver anything. */
+    @Override
+    public boolean isConfigured() {
+        return botService.getReadyJda() != null;
+    }
+
     @Override
     public boolean sendText(String text) {
         if (text == null || text.isBlank()) {
